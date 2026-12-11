@@ -50,29 +50,36 @@ jobs:
             const { owner, repo } = context.repo;
             const repoFull = `${owner}/${repo}`.toLowerCase();
 
-            const prs = await github.graphql.paginate(
-              `query ($owner: String!, $repo: String!, $cursor: String) {
-                repository(owner: $owner, name: $repo) {
-                  pullRequests(states: OPEN, first: 50, after: $cursor) {
-                    nodes {
-                      id
-                      number
-                      title
-                      body
-                      isDraft
-                      author { login }
-                      labels(first: 50) { nodes { name } }
-                      closingIssuesReferences(first: 25) {
-                        nodes { number repository { nameWithOwner } }
+            // github-script has no graphql.paginate, so page through by hand
+            const pulls = [];
+            let cursor = null;
+            do {
+              const { repository } = await github.graphql(
+                `query ($owner: String!, $repo: String!, $cursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequests(states: OPEN, first: 50, after: $cursor) {
+                      nodes {
+                        id
+                        number
+                        title
+                        body
+                        isDraft
+                        author { login }
+                        labels(first: 50) { nodes { name } }
+                        closingIssuesReferences(first: 25) {
+                          nodes { number repository { nameWithOwner } }
+                        }
                       }
+                      pageInfo { hasNextPage endCursor }
                     }
-                    pageInfo { hasNextPage endCursor }
                   }
-                }
-              }`,
-              { owner, repo }
-            );
-            const pulls = prs.repository.pullRequests.nodes;
+                }`,
+                { owner, repo, cursor }
+              );
+              const page = repository.pullRequests;
+              pulls.push(...page.nodes);
+              cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+            } while (cursor);
 
             // Issue number -> label names, or null if it's not an issue in this repo.
             const issueCache = new Map();
@@ -95,7 +102,8 @@ jobs:
               for (const ref of pr.closingIssuesReferences.nodes) {
                 if (ref.repository.nameWithOwner.toLowerCase() === repoFull) numbers.add(ref.number);
               }
-              const body = pr.body || '';
+              // Ignore HTML comments, e.g. the PR template's "Fixes #123" example
+              const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
               for (const m of body.matchAll(/(?:^|[^\w/&])#(\d+)\b/g)) numbers.add(Number(m[1]));
               const url = new RegExp(`https://github\\.com/${owner}/${repo}/issues/(\\d+)`, 'gi');
               for (const m of body.matchAll(url)) numbers.add(Number(m[1]));
